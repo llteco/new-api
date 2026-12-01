@@ -4426,6 +4426,37 @@ export function ChannelMutateDrawer({
 
                             <FormField
                               control={form.control}
+                              name='timeout_seconds'
+                              render={({ field }) => (
+                                <FormItem>
+                                  <FormLabel>
+                                    {t('Request Timeout (seconds)')}
+                                  </FormLabel>
+                                  <FormControl>
+                                    <Input
+                                      type='number'
+                                      min={0}
+                                      max={3600}
+                                      placeholder='0'
+                                      {...field}
+                                      value={field.value ?? 0}
+                                      onChange={(e) =>
+                                        field.onChange(Number(e.target.value))
+                                      }
+                                    />
+                                  </FormControl>
+                                  <FormDescription>
+                                    {t(
+                                      'Per-attempt upstream timeout for this channel. 0 uses the global default. Streaming requests only bound the wait for response headers; non-streaming requests bound the whole response.'
+                                    )}
+                                  </FormDescription>
+                                  <FormMessage />
+                                </FormItem>
+                              )}
+                            />
+
+                            <FormField
+                              control={form.control}
                               name='system_prompt'
                               render={({ field }) => (
                                 <FormItem>

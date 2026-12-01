@@ -23,16 +23,21 @@ type ChannelSettings struct {
 	// HTTP2ConnectionShards spreads HTTP/2 traffic across N independent transports
 	// (1-8). Zero/unset means 1. Ignored when HTTPProtocol is "http1".
 	HTTP2ConnectionShards int `json:"http2_connection_shards,omitempty"`
+	// TimeoutSeconds overrides the per-attempt upstream timeout for this channel.
+	// Zero uses the global RELAY_STREAM_HEADER_TIMEOUT / RELAY_NON_STREAM_TIMEOUT.
+	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
 }
 
 const (
 	HTTPProtocolAuto         = "auto"
 	HTTPProtocolHTTP1        = "http1"
 	MaxHTTP2ConnectionShards = 8
+	// MaxChannelTimeoutSeconds bounds the per-channel request timeout override.
+	MaxChannelTimeoutSeconds = 3600
 )
 
-// ValidateHTTPTransport validates save-time HTTP transport channel settings.
-func (s *ChannelSettings) ValidateHTTPTransport() error {
+// ValidateSaveSettings validates save-time channel settings.
+func (s *ChannelSettings) ValidateSaveSettings() error {
 	if s == nil {
 		return nil
 	}
@@ -47,6 +52,9 @@ func (s *ChannelSettings) ValidateHTTPTransport() error {
 	}
 	if protocol == HTTPProtocolHTTP1 && s.HTTP2ConnectionShards > 1 {
 		return fmt.Errorf("http2_connection_shards must be 1 when http_protocol is http1")
+	}
+	if s.TimeoutSeconds < 0 || s.TimeoutSeconds > MaxChannelTimeoutSeconds {
+		return fmt.Errorf("invalid timeout_seconds: %d", s.TimeoutSeconds)
 	}
 	return nil
 }

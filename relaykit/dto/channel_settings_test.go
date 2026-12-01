@@ -620,25 +620,34 @@ func TestChannelSettingsHTTPTransportJSONRoundTrip(t *testing.T) {
 	assert.NotContains(t, string(encoded), "http_protocol")
 }
 
-func TestChannelSettingsValidateHTTPTransport(t *testing.T) {
-	require.NoError(t, (&ChannelSettings{}).ValidateHTTPTransport())
-	require.NoError(t, (&ChannelSettings{HTTPProtocol: "AUTO"}).ValidateHTTPTransport())
-	require.NoError(t, (&ChannelSettings{HTTPProtocol: "http1"}).ValidateHTTPTransport())
-	require.NoError(t, (&ChannelSettings{HTTP2ConnectionShards: 8}).ValidateHTTPTransport())
+func TestChannelSettingsValidateSaveSettings(t *testing.T) {
+	require.NoError(t, (&ChannelSettings{}).ValidateSaveSettings())
+	require.NoError(t, (&ChannelSettings{HTTPProtocol: "AUTO"}).ValidateSaveSettings())
+	require.NoError(t, (&ChannelSettings{HTTPProtocol: "http1"}).ValidateSaveSettings())
+	require.NoError(t, (&ChannelSettings{HTTP2ConnectionShards: 8}).ValidateSaveSettings())
+	require.NoError(t, (&ChannelSettings{TimeoutSeconds: MaxChannelTimeoutSeconds}).ValidateSaveSettings())
 
-	err := (&ChannelSettings{HTTPProtocol: "http2"}).ValidateHTTPTransport()
+	err := (&ChannelSettings{HTTPProtocol: "http2"}).ValidateSaveSettings()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "http_protocol")
 
-	err = (&ChannelSettings{HTTP2ConnectionShards: -1}).ValidateHTTPTransport()
+	err = (&ChannelSettings{HTTP2ConnectionShards: -1}).ValidateSaveSettings()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "http2_connection_shards")
 
-	err = (&ChannelSettings{HTTP2ConnectionShards: 9}).ValidateHTTPTransport()
+	err = (&ChannelSettings{HTTP2ConnectionShards: 9}).ValidateSaveSettings()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "http2_connection_shards")
 
-	err = (&ChannelSettings{HTTPProtocol: "http1", HTTP2ConnectionShards: 2}).ValidateHTTPTransport()
+	err = (&ChannelSettings{HTTPProtocol: "http1", HTTP2ConnectionShards: 2}).ValidateSaveSettings()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "http2_connection_shards")
+
+	err = (&ChannelSettings{TimeoutSeconds: -1}).ValidateSaveSettings()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "timeout_seconds")
+
+	err = (&ChannelSettings{TimeoutSeconds: MaxChannelTimeoutSeconds + 1}).ValidateSaveSettings()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "timeout_seconds")
 }
