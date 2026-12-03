@@ -102,7 +102,11 @@ func main() {
 	}
 
 	// 模型预约授权快照；表由 migrateDB 创建，内存缓存只读。
-	model.InitReservationCache()
+	// 多节点部署下事件只会触达一个节点，其他节点靠 SyncReservationCache 周期性收敛。
+	if err := model.InitReservationCache(); err != nil {
+		common.SysError("failed to load reservation cache: " + err.Error())
+	}
+	go model.SyncReservationCache(common.SyncFrequency)
 
 	// Warm pricing after channel cache initialization so Advanced Custom
 	// endpoint inference can read cached route settings on first request.
@@ -296,6 +300,10 @@ func InitResources() error {
 
 	// 加载环境变量
 	common.InitEnv()
+
+	// 预约门控配置读的是进程环境变量，必须等 .env 加载后再读一次，
+	// 否则写在 .env 里的 MODEL_RESERVATION_* 会被包初始化阶段的默认值覆盖。
+	model.InitReservationConfig()
 
 	logger.SetupLogger()
 

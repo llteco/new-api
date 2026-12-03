@@ -58,6 +58,17 @@ func (p *RetryParam) triedChannelIds() []int {
 	return ids
 }
 
+// ReservationAllowedChannels 返回网关中间件写入的预约授权渠道集合。
+// nil 表示该请求不受预约限制。
+func ReservationAllowedChannels(c *gin.Context) map[int]bool {
+	value, ok := common.GetContextKey(c, constant.ContextKeyReservationAllowedChannels)
+	if !ok || value == nil {
+		return nil
+	}
+	allowed, _ := value.(map[int]bool)
+	return allowed
+}
+
 // CacheGetRandomSatisfiedChannel tries to get a random channel that satisfies
 // the requirements, excluding channels already attempted in this request.
 // 尝试获取一个满足要求的随机渠道，排除本次请求已尝试过的渠道。
@@ -77,18 +88,6 @@ func (p *RetryParam) triedChannelIds() []int {
 //
 //   - Uses ContextKeyAutoGroupIndex to track the current group index.
 //     使用 ContextKeyAutoGroupIndex 跟踪当前分组索引。
-//
-// ReservationAllowedChannels 返回网关中间件写入的预约授权渠道集合。
-// nil 表示该请求不受预约限制。
-func ReservationAllowedChannels(c *gin.Context) map[int]bool {
-	value, ok := common.GetContextKey(c, constant.ContextKeyReservationAllowedChannels)
-	if !ok || value == nil {
-		return nil
-	}
-	allowed, _ := value.(map[int]bool)
-	return allowed
-}
-
 func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, error) {
 	selectGroup := param.TokenGroup
 	excludeChannelIds := param.triedChannelIds()

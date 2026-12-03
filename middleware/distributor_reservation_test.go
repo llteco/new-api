@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -159,4 +160,28 @@ func TestDistributeReservationGateOffModeDoesNotBlock(t *testing.T) {
 	bob := newDistributeContext("bob@example.com", common.RoleCommonUser, `{"model":"reservation-gate-model"}`)
 	Distribute()(bob)
 	assert.Equal(t, http.StatusOK, bob.Writer.Status())
+}
+
+// 令牌指定渠道同样受 grant 约束：授权只允许路由到该 grant 的实例渠道。
+func TestDistributeReservationGateRestrictsPinnedChannel(t *testing.T) {
+	setupReservationDistributorTest(t)
+	setReservationGateModeForTest(t, "enforce")
+	seedReservationChannelAndGrant(t, "alice@example.com")
+
+	other := &model.Channel{
+		Name:   "other-reservation-model-channel",
+		Type:   constant.ChannelTypeOpenAI,
+		Key:    "sk-other",
+		Status: common.ChannelStatusEnabled,
+		Models: "reservation-gate-model",
+		Group:  "default",
+	}
+	require.NoError(t, model.DB.Create(other).Error)
+	require.NoError(t, other.AddAbilities(nil))
+	model.InitChannelCache()
+
+	alice := newDistributeContext("alice@example.com", common.RoleCommonUser, `{"model":"reservation-gate-model"}`)
+	common.SetContextKey(alice, constant.ContextKeyTokenSpecificChannelId, strconv.Itoa(other.Id))
+	Distribute()(alice)
+	assert.Equal(t, http.StatusForbidden, alice.Writer.Status())
 }

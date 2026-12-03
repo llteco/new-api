@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -107,6 +108,8 @@ var (
 	reservationChannelGroup = "default"
 
 	reservationApplyLock sync.Mutex
+	// reservationReloadLock 串行化"读库 + 整体替换"，避免并发的重载按旧快照覆盖新快照。
+	reservationReloadLock sync.Mutex
 
 	reservationCacheLock   sync.RWMutex
 	reservationModelSet    = map[string]bool{}
@@ -130,6 +133,7 @@ func init() {
 }
 
 // InitReservationConfig 重新读取环境变量；测试可在设置环境变量后再次调用。
+// InitResources 在加载 .env 之后也会再次调用，保证 .env 中的配置生效。
 func InitReservationConfig() {
 	mode := strings.ToLower(strings.TrimSpace(common.GetEnvOrDefaultString("MODEL_RESERVATION_GATE_MODE", "off")))
 	switch mode {
@@ -154,24 +158,24 @@ func normalizeReservationEmail(email string) string {
 }
 
 // InitReservationCache 从数据库重建只读快照。数据集只有当前预约量级，全量加载即可。
-func InitReservationCache() {
+// 读取失败时返回错误并保留原有快照，调用方可据此重试而不是静默沿用旧授权。
+func InitReservationCache() error {
 	if DB == nil {
-		return
+		return nil
 	}
+	reservationReloadLock.Lock()
+	defer reservationReloadLock.Unlock()
 	var models []ReservationModel
 	var grants []ReservationGrant
 	var instances []ReservationInstance
 	if err := DB.Find(&models).Error; err != nil {
-		common.SysError("failed to load reservation models: " + err.Error())
-		return
+		return fmt.Errorf("load reservation models: %w", err)
 	}
 	if err := DB.Find(&grants).Error; err != nil {
-		common.SysError("failed to load reservation grants: " + err.Error())
-		return
+		return fmt.Errorf("load reservation grants: %w", err)
 	}
 	if err := DB.Find(&instances).Error; err != nil {
-		common.SysError("failed to load reservation instances: " + err.Error())
-		return
+		return fmt.Errorf("load reservation instances: %w", err)
 	}
 
 	newModels := make(map[string]bool, len(models))
@@ -208,6 +212,18 @@ func InitReservationCache() {
 	reservationGrantMap = newGrants
 	reservationInstanceMap = newInstances
 	reservationCacheLock.Unlock()
+	return nil
+}
+
+// SyncReservationCache 周期性从数据库重建预约快照。多节点部署下，事件只会触达
+// 处理该批请求的节点；其他节点必须靠周期性重载才能看到新增/撤销的授权。
+func SyncReservationCache(frequency int) {
+	for {
+		time.Sleep(time.Duration(frequency) * time.Second)
+		if err := InitReservationCache(); err != nil {
+			common.SysError("failed to sync reservation cache: " + err.Error())
+		}
+	}
 }
 
 // IsReservationModel 判断模型是否由预约纳管。匹配规则与 token 模型白名单一致。
@@ -341,7 +357,9 @@ func ApplyReservationEvents(events []ReservationEvent) ([]ReservationEventResult
 	for i := range events {
 		result, changed, err := applyReservationEvent(&events[i], now)
 		if err != nil {
-			InitReservationCache()
+			if reloadErr := InitReservationCache(); reloadErr != nil {
+				common.SysError("failed to reload reservation cache: " + reloadErr.Error())
+			}
 			if channelChanged {
 				InitChannelCache()
 			}
@@ -355,11 +373,26 @@ func ApplyReservationEvents(events []ReservationEvent) ([]ReservationEventResult
 	DB.Where("expires_at < ?", now-7*24*3600).Delete(&ReservationGrant{})
 	DB.Where("applied_at < ?", now-7*24*3600).Delete(&ReservationEventLog{})
 
-	InitReservationCache()
+	// 快照重建失败时必须返回错误：调用方会重试整批，而不会把"已撤销但仍在本
+	// 进程缓存中生效"的授权当成成功。
+	if err := InitReservationCache(); err != nil {
+		return results, err
+	}
 	if channelChanged {
 		InitChannelCache()
 	}
 	return results, nil
+}
+
+// reservationEventInvalidError 表示事件本身非法（不可重试），对应 rejected。
+type reservationEventInvalidError struct {
+	msg string
+}
+
+func (e *reservationEventInvalidError) Error() string { return e.msg }
+
+func invalidReservationEvent(format string, args ...any) error {
+	return &reservationEventInvalidError{msg: fmt.Sprintf(format, args...)}
 }
 
 func applyReservationEvent(event *ReservationEvent, now int64) (ReservationEventResult, bool, error) {
@@ -383,26 +416,35 @@ func applyReservationEvent(event *ReservationEvent, now int64) (ReservationEvent
 	var applied bool
 	var ignored bool
 	var channelChanged bool
-	switch strings.TrimSpace(event.Type) {
-	case ReservationEventInstanceOnline:
-		applied, ignored, channelChanged, err = applyReservationInstanceOnline(event, now)
-	case ReservationEventInstanceOffline:
-		applied, ignored, channelChanged, err = applyReservationInstanceOffline(event, now)
-	case ReservationEventGrant:
-		applied, ignored, err = applyReservationGrant(event, now)
-	case ReservationEventRevoke:
-		applied, ignored, err = applyReservationRevoke(event, now)
-	default:
-		result.Status = ReservationResultRejected
-		result.Error = fmt.Sprintf("unknown event type %q", event.Type)
-		return result, false, nil
-	}
-	if err != nil {
-		return result, false, err
-	}
-
-	if err := DB.Create(&ReservationEventLog{EventId: result.EventId, AppliedAt: now}).Error; err != nil {
-		return result, false, err
+	// 每个事件及其幂等记录在同一事务内提交：既保证状态与 revision 的读改写原子，
+	// 也避免事件已生效但幂等记录缺失导致重放重复生效。
+	txErr := DB.Transaction(func(tx *gorm.DB) error {
+		var handlerErr error
+		switch strings.TrimSpace(event.Type) {
+		case ReservationEventInstanceOnline:
+			applied, ignored, channelChanged, handlerErr = applyReservationInstanceOnline(tx, event, now)
+		case ReservationEventInstanceOffline:
+			applied, ignored, channelChanged, handlerErr = applyReservationInstanceOffline(tx, event, now)
+		case ReservationEventGrant:
+			applied, ignored, handlerErr = applyReservationGrant(tx, event, now)
+		case ReservationEventRevoke:
+			applied, ignored, handlerErr = applyReservationRevoke(tx, event, now)
+		default:
+			return invalidReservationEvent("unknown event type %q", event.Type)
+		}
+		if handlerErr != nil {
+			return handlerErr
+		}
+		return tx.Create(&ReservationEventLog{EventId: result.EventId, AppliedAt: now}).Error
+	})
+	if txErr != nil {
+		var invalid *reservationEventInvalidError
+		if errors.As(txErr, &invalid) {
+			result.Status = ReservationResultRejected
+			result.Error = invalid.msg
+			return result, false, nil
+		}
+		return result, false, txErr
 	}
 	switch {
 	case ignored:
@@ -415,10 +457,10 @@ func applyReservationEvent(event *ReservationEvent, now int64) (ReservationEvent
 	return result, channelChanged, nil
 }
 
-func applyReservationInstanceOnline(event *ReservationEvent, now int64) (bool, bool, bool, error) {
+func applyReservationInstanceOnline(tx *gorm.DB, event *ReservationEvent, now int64) (bool, bool, bool, error) {
 	instance := event.Instance
 	if instance == nil {
-		return false, false, false, fmt.Errorf("instance.online requires instance")
+		return false, false, false, invalidReservationEvent("instance.online requires instance")
 	}
 	instanceId := strings.TrimSpace(instance.InstanceId)
 	if instanceId == "" {
@@ -435,11 +477,11 @@ func applyReservationInstanceOnline(event *ReservationEvent, now int64) (bool, b
 		expiresAt = event.ExpiresAt
 	}
 	if instanceId == "" || modelName == "" || endpoint == "" || apiKey == "" || expiresAt <= 0 {
-		return false, false, false, fmt.Errorf("instance.online requires instanceId, model, endpoint, apiKey and expiresAt")
+		return false, false, false, invalidReservationEvent("instance.online requires instanceId, model, endpoint, apiKey and expiresAt")
 	}
 
 	var existing ReservationInstance
-	err := DB.First(&existing, "instance_id = ?", instanceId).Error
+	err := lockForUpdate(tx).First(&existing, "instance_id = ?", instanceId).Error
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return false, false, false, err
 	}
@@ -459,39 +501,39 @@ func applyReservationInstanceOnline(event *ReservationEvent, now int64) (bool, b
 	if err == nil {
 		record.ChannelId = existing.ChannelId
 	}
-	if err := DB.Clauses(clause.OnConflict{UpdateAll: true}).Create(&record).Error; err != nil {
+	if err := tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&record).Error; err != nil {
 		return false, false, false, err
 	}
-	if err := DB.Clauses(clause.OnConflict{
+	if err := tx.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "model"}},
 		DoUpdates: clause.AssignmentColumns([]string{"last_seen_at"}),
 	}).Create(&ReservationModel{Model: modelName, LastSeenAt: now}).Error; err != nil {
 		return false, false, false, err
 	}
 
-	channelId, err := upsertReservationChannel(instanceId, modelName, endpoint, apiKey, now)
+	channelId, err := upsertReservationChannel(tx, instanceId, modelName, endpoint, apiKey, now)
 	if err != nil {
 		return false, false, false, err
 	}
 	if channelId != record.ChannelId {
-		if err := DB.Model(&ReservationInstance{}).Where("instance_id = ?", instanceId).Update("channel_id", channelId).Error; err != nil {
+		if err := tx.Model(&ReservationInstance{}).Where("instance_id = ?", instanceId).Update("channel_id", channelId).Error; err != nil {
 			return false, false, false, err
 		}
 	}
 	return true, false, true, nil
 }
 
-func applyReservationInstanceOffline(event *ReservationEvent, now int64) (bool, bool, bool, error) {
+func applyReservationInstanceOffline(tx *gorm.DB, event *ReservationEvent, now int64) (bool, bool, bool, error) {
 	instanceId := strings.TrimSpace(event.InstanceId)
 	if instanceId == "" && event.Instance != nil {
 		instanceId = strings.TrimSpace(event.Instance.InstanceId)
 	}
 	if instanceId == "" {
-		return false, false, false, fmt.Errorf("instance.offline requires instanceId")
+		return false, false, false, invalidReservationEvent("instance.offline requires instanceId")
 	}
 
 	var existing ReservationInstance
-	err := DB.First(&existing, "instance_id = ?", instanceId).Error
+	err := lockForUpdate(tx).First(&existing, "instance_id = ?", instanceId).Error
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return false, false, false, err
 	}
@@ -511,14 +553,15 @@ func applyReservationInstanceOffline(event *ReservationEvent, now int64) (bool, 
 		record.Endpoint = existing.Endpoint
 		record.ExpiresAt = existing.ExpiresAt
 	}
-	if createErr := DB.Clauses(clause.OnConflict{UpdateAll: true}).Create(&record).Error; createErr != nil {
+	if createErr := tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&record).Error; createErr != nil {
 		return false, false, false, createErr
 	}
 
 	if record.ChannelId <= 0 {
 		return true, false, false, nil
 	}
-	channel, channelErr := GetChannelById(record.ChannelId, true)
+	var channel Channel
+	channelErr := tx.First(&channel, "id = ?", record.ChannelId).Error
 	if errors.Is(channelErr, gorm.ErrRecordNotFound) {
 		return true, false, false, nil
 	}
@@ -526,24 +569,27 @@ func applyReservationInstanceOffline(event *ReservationEvent, now int64) (bool, 
 		return false, false, false, channelErr
 	}
 	channel.Status = common.ChannelStatusManuallyDisabled
-	if updateErr := channel.Update(); updateErr != nil {
+	if updateErr := tx.Model(&channel).Update("status", common.ChannelStatusManuallyDisabled).Error; updateErr != nil {
+		return false, false, false, updateErr
+	}
+	if updateErr := channel.UpdateAbilities(tx); updateErr != nil {
 		return false, false, false, updateErr
 	}
 	return true, false, true, nil
 }
 
-func applyReservationGrant(event *ReservationEvent, now int64) (bool, bool, error) {
+func applyReservationGrant(tx *gorm.DB, event *ReservationEvent, now int64) (bool, bool, error) {
 	email := normalizeReservationEmail(event.Email)
 	modelName := strings.TrimSpace(event.Model)
 	instanceId := strings.TrimSpace(event.InstanceId)
 	if email == "" || modelName == "" || instanceId == "" || event.ReservationId <= 0 || event.ExpiresAt <= 0 {
-		return false, false, fmt.Errorf("grant requires email, model, instanceId, reservationId and expiresAt")
+		return false, false, invalidReservationEvent("grant requires email, model, instanceId, reservationId and expiresAt")
 	}
 	if event.ExpiresAt <= now {
 		return false, true, nil
 	}
 
-	stale, err := reservationRevisionStale(event.ReservationId, event.Revision)
+	stale, revisionExists, err := reservationRevisionStale(tx, event.ReservationId, event.Revision)
 	if err != nil {
 		return false, false, err
 	}
@@ -559,37 +605,37 @@ func applyReservationGrant(event *ReservationEvent, now int64) (bool, bool, erro
 		ExpiresAt:     event.ExpiresAt,
 		UpdatedAt:     now,
 	}
-	if err := DB.Clauses(clause.OnConflict{
+	if err := tx.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "reservation_id"}},
 		DoUpdates: clause.AssignmentColumns([]string{"email", "model", "instance_id", "expires_at", "updated_at"}),
 	}).Create(&grant).Error; err != nil {
 		return false, false, err
 	}
-	if err := DB.Clauses(clause.OnConflict{
+	if err := tx.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "model"}},
 		DoUpdates: clause.AssignmentColumns([]string{"last_seen_at"}),
 	}).Create(&ReservationModel{Model: modelName, LastSeenAt: now}).Error; err != nil {
 		return false, false, err
 	}
-	if err := upsertReservationRevision(event.ReservationId, event.Revision); err != nil {
+	if err := writeReservationRevision(tx, event.ReservationId, event.Revision, revisionExists); err != nil {
 		return false, false, err
 	}
 	return true, false, nil
 }
 
-func applyReservationRevoke(event *ReservationEvent, now int64) (bool, bool, error) {
+func applyReservationRevoke(tx *gorm.DB, event *ReservationEvent, now int64) (bool, bool, error) {
 	if event.ReservationId > 0 {
-		stale, err := reservationRevisionStale(event.ReservationId, event.Revision)
+		stale, revisionExists, err := reservationRevisionStale(tx, event.ReservationId, event.Revision)
 		if err != nil {
 			return false, false, err
 		}
 		if stale {
 			return false, true, nil
 		}
-		if err := DB.Where("reservation_id = ?", event.ReservationId).Delete(&ReservationGrant{}).Error; err != nil {
+		if err := tx.Where("reservation_id = ?", event.ReservationId).Delete(&ReservationGrant{}).Error; err != nil {
 			return false, false, err
 		}
-		if err := upsertReservationRevision(event.ReservationId, event.Revision); err != nil {
+		if err := writeReservationRevision(tx, event.ReservationId, event.Revision, revisionExists); err != nil {
 			return false, false, err
 		}
 		return true, false, nil
@@ -599,9 +645,9 @@ func applyReservationRevoke(event *ReservationEvent, now int64) (bool, bool, err
 	modelName := strings.TrimSpace(event.Model)
 	instanceId := strings.TrimSpace(event.InstanceId)
 	if email == "" || modelName == "" {
-		return false, false, fmt.Errorf("revoke requires reservationId or email and model")
+		return false, false, invalidReservationEvent("revoke requires reservationId or email and model")
 	}
-	query := DB.Where("email = ? AND model = ?", email, modelName)
+	query := tx.Where("email = ? AND model = ?", email, modelName)
 	if instanceId != "" {
 		query = query.Where("instance_id = ?", instanceId)
 	}
@@ -611,31 +657,38 @@ func applyReservationRevoke(event *ReservationEvent, now int64) (bool, bool, err
 	return true, false, nil
 }
 
-func reservationRevisionStale(reservationId int64, revision int64) (bool, error) {
+// reservationRevisionStale 在事务内锁定 revision 行后比较，保证跨节点的读改写原子：
+// 并发节点无法在检查之后把 revision 回退或复活已撤销的授权。
+// revisionExists 表示该预约是否已有 revision 记录，供写入时选择插入或单调更新。
+func reservationRevisionStale(tx *gorm.DB, reservationId int64, revision int64) (stale bool, revisionExists bool, err error) {
 	var state ReservationRevision
-	err := DB.First(&state, "reservation_id = ?", reservationId).Error
+	err = lockForUpdate(tx).First(&state, "reservation_id = ?", reservationId).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return false, nil
+		return false, false, nil
 	}
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	return state.Revision > revision, nil
+	return state.Revision > revision, true, nil
 }
 
-func upsertReservationRevision(reservationId int64, revision int64) error {
-	return DB.Clauses(clause.OnConflict{UpdateAll: true}).Create(&ReservationRevision{
-		ReservationId: reservationId,
-		Revision:      revision,
-	}).Error
+// writeReservationRevision 推进 revision。行不存在时用 INSERT：并发节点同时插入
+// 会因主键冲突让本次事务失败并重试，重试时走锁定分支，revision 因此只会前进。
+func writeReservationRevision(tx *gorm.DB, reservationId int64, revision int64, revisionExists bool) error {
+	if !revisionExists {
+		return tx.Create(&ReservationRevision{ReservationId: reservationId, Revision: revision}).Error
+	}
+	return tx.Model(&ReservationRevision{}).
+		Where("reservation_id = ? AND revision < ?", reservationId, revision).
+		Update("revision", revision).Error
 }
 
-func upsertReservationChannel(instanceId, modelName, endpoint, apiKey string, now int64) (int, error) {
+func upsertReservationChannel(tx *gorm.DB, instanceId, modelName, endpoint, apiKey string, now int64) (int, error) {
 	name := "reservation-" + instanceId
 	tag := reservationChannelTag
 
 	var existing Channel
-	err := DB.Where("name = ? AND tag = ?", name, tag).First(&existing).Error
+	err := tx.Where("name = ? AND tag = ?", name, tag).First(&existing).Error
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return 0, err
 	}
@@ -665,12 +718,18 @@ func upsertReservationChannel(instanceId, modelName, endpoint, apiKey string, no
 	channel.AutoBan = &autoBan
 
 	if channel.Id == 0 {
-		if err := channel.Insert(); err != nil {
+		if err := tx.Create(channel).Error; err != nil {
+			return 0, err
+		}
+		if err := channel.AddAbilities(tx); err != nil {
 			return 0, err
 		}
 		return channel.Id, nil
 	}
-	if err := channel.Update(); err != nil {
+	if err := tx.Model(channel).Updates(channel).Error; err != nil {
+		return 0, err
+	}
+	if err := channel.UpdateAbilities(tx); err != nil {
 		return 0, err
 	}
 	return channel.Id, nil

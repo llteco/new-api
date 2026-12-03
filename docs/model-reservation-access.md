@@ -151,5 +151,8 @@ new-api 不轮询调度器，也不修改用户 token 的 `ModelLimits`；授权
 - 自动创建的渠道固定落在 `MODEL_RESERVATION_CHANNEL_GROUP`（默认 `default`）；token 使用其它 group 时不会路由到这些模型。
 - 预约模型名不要和现有公共渠道重名，否则门控会同时影响公共渠道。
 - 只覆盖显式登记为预约实例的模型；用户在开发环境里手动起的推理服务不在范围内。
-- 模型必须提供 `apiKey`；空 key 会被 `instance.online` 拒绝。
+- 模型必须提供 `apiKey`；空 key 会被 `instance.online` 以 `rejected` 拒绝，且不会阻塞同批后续事件。
 - 管理员绕过门控；如需完全严格，把 `MODEL_RESERVATION_BYPASS_ADMIN=false`。
+- 多节点部署时，授权快照按 `SYNC_FREQUENCY`（默认 60 秒）从数据库重载，事件只需投递到任意一个节点；其它节点的生效延迟不超过该周期。
+- 锁定原任务渠道的提交（如 `/v1/videos/:id/remix`）同样校验 grant，且锁定的渠道必须属于该 grant 的实例。
+- 事件按批顺序应用；单条事件以 `eventId` 幂等，`revision` 在读改写事务内推进，跨节点重试不会回退已撤销的授权。

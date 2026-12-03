@@ -40,12 +40,12 @@ func setupReservationTestDB(t *testing.T) {
 	originalMode, originalBypass := reservationGateMode, reservationBypassAdmin
 	t.Cleanup(func() {
 		reservationGateMode, reservationBypassAdmin = originalMode, originalBypass
-		InitReservationCache()
+		require.NoError(t, InitReservationCache())
 		InitChannelCache()
 	})
 	reservationGateMode = "enforce"
 	reservationBypassAdmin = true
-	InitReservationCache()
+	require.NoError(t, InitReservationCache())
 	InitChannelCache()
 }
 
@@ -270,4 +270,31 @@ func TestGetRandomSatisfiedChannelWithAllowedFiltersCandidates(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, selected)
 	assert.Equal(t, first.Id, selected.Id)
+}
+
+// 非法事件必须逐条 rejected，且不能中断同批后续事件或让调用方重试。
+func TestReservationInvalidEventRejectedWithoutStoppingBatch(t *testing.T) {
+	setupReservationTestDB(t)
+	now := common.GetTimestamp()
+
+	results, err := ApplyReservationEvents([]ReservationEvent{
+		{
+			EventId:  "bad-instance-online",
+			Type:     ReservationEventInstanceOnline,
+			Revision: 1,
+			Instance: &ReservationInstanceEvent{
+				InstanceId: "bad-inst",
+				Model:      "reservation-bad",
+				Endpoint:   "http://bad-inst.reservation.svc.cluster.local:8000",
+				// apiKey 缺失，属于事件本身非法。
+				ExpiresAt: now + 3600,
+			},
+		},
+		reservationInstanceOnlineEvent("inst-after-bad", "reservation-after-bad", 1, now+3600),
+	})
+	require.NoError(t, err)
+	require.Len(t, results, 2)
+	assert.Equal(t, ReservationResultRejected, results[0].Status)
+	assert.Contains(t, results[0].Error, "apiKey")
+	assert.Equal(t, ReservationResultApplied, results[1].Status)
 }

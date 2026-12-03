@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	taskdto "github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
@@ -593,6 +594,19 @@ func RelayTask(c *gin.Context) {
 		return
 	}
 
+	// remix 等锁定原任务渠道的提交不经过 Distribute 的渠道选择，必须在模型已知后
+	// 单独校验预约授权，并确认锁定的渠道属于该 grant 的实例。
+	if lockedChannel, ok := relayInfo.LockedChannel.(*model.Channel); ok && lockedChannel != nil {
+		if middleware.EnforceReservationAccess(c, relayInfo.OriginModelName) {
+			respondTaskError(c, reservationRequiredTaskError(c, relayInfo.OriginModelName))
+			return
+		}
+		if allowed := service.ReservationAllowedChannels(c); allowed != nil && !allowed[lockedChannel.Id] {
+			respondTaskError(c, reservationRequiredTaskError(c, relayInfo.OriginModelName))
+			return
+		}
+	}
+
 	var result *relay.TaskSubmitResult
 	var taskErr *taskdto.TaskError
 	defer func() {
@@ -776,6 +790,14 @@ func respondTaskError(c *gin.Context, taskErr *taskdto.TaskError) {
 		taskErr.Message = "当前分组上游负载已饱和，请稍后再试"
 	}
 	c.JSON(taskErr.StatusCode, taskErr)
+}
+
+func reservationRequiredTaskError(c *gin.Context, modelName string) *taskdto.TaskError {
+	return service.TaskErrorWrapperLocal(
+		errors.New(i18n.T(c, i18n.MsgDistributorReservationRequired, map[string]any{"Model": modelName})),
+		"task_reservation_required",
+		http.StatusForbidden,
+	)
 }
 
 func shouldRetryTaskRelay(c *gin.Context, taskErr *taskdto.TaskError) bool {

@@ -44,7 +44,7 @@ func setupReservationControllerTestDB(t *testing.T) *gorm.DB {
 	originalCache := common.MemoryCacheEnabled
 	common.MemoryCacheEnabled = true
 	model.InitReservationConfig()
-	model.InitReservationCache()
+	require.NoError(t, model.InitReservationCache())
 	model.InitChannelCache()
 	t.Cleanup(func() {
 		common.MemoryCacheEnabled = originalCache

@@ -64,9 +64,10 @@ func abortDistributeWithErrorLog(c *gin.Context, statusCode int, message string,
 	model.RecordErrorLog(c, userId, channelId, modelName, c.GetString("token_name"), content, c.GetInt("token_id"), 0, false, group, other)
 }
 
-// enforceReservationAccess 对预约纳管模型做访问门控。返回 true 表示拒绝请求。
+// EnforceReservationAccess 对预约纳管模型做访问门控。返回 true 表示拒绝请求。
 // 通过时把可路由的 channel 集合写入 context，后续初次选择与 failover 都只在该集合内选。
-func enforceReservationAccess(c *gin.Context, modelName string) bool {
+// 除 Distribute 外，锁定原任务渠道的提交路径（如视频 remix）也需要调用它。
+func EnforceReservationAccess(c *gin.Context, modelName string) bool {
 	if modelName == "" || !model.IsReservationModel(modelName) {
 		return false
 	}
@@ -102,7 +103,7 @@ func Distribute() func(c *gin.Context) {
 			abortDistributeWithErrorLog(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": err.Error()}), "", 0, types.ErrorCodeInvalidRequest)
 			return
 		}
-		if shouldSelectChannel && enforceReservationAccess(c, modelRequest.Model) {
+		if shouldSelectChannel && EnforceReservationAccess(c, modelRequest.Model) {
 			abortDistributeWithErrorLog(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorReservationRequired, map[string]any{"Model": modelRequest.Model}), modelRequest.Model, 0, types.ErrorCodeAccessDenied)
 			return
 		}
@@ -119,6 +120,11 @@ func Distribute() func(c *gin.Context) {
 			}
 			if channel.Status != common.ChannelStatusEnabled {
 				abortDistributeWithErrorLog(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorChannelDisabled), modelRequest.Model, channel.Id, types.ErrorCodeAccessDenied)
+				return
+			}
+			// 令牌指定渠道同样受预约授权约束：有 grant 时只允许该 grant 的实例渠道。
+			if allowed := service.ReservationAllowedChannels(c); allowed != nil && !allowed[channel.Id] {
+				abortDistributeWithErrorLog(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorReservationRequired, map[string]any{"Model": modelRequest.Model}), modelRequest.Model, channel.Id, types.ErrorCodeAccessDenied)
 				return
 			}
 		} else {
