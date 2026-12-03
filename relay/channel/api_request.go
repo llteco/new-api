@@ -545,17 +545,24 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	// Bound a single channel attempt so a stuck upstream cannot delay failover
 	// indefinitely. Streaming requests bound only the wait for response headers
 	// (the stream body is governed by the streaming idle timeout); non-streaming
-	// requests bound the whole response, including the body read.
+	// requests bound the whole response, including the body read. A per-channel
+	// override replaces both global bounds when set.
+	streamHeaderTimeout := common2.RelayStreamHeaderTimeout
+	nonStreamTimeout := common2.RelayNonStreamTimeout
+	if override := info.ChannelSetting.TimeoutSeconds; override > 0 {
+		streamHeaderTimeout = override
+		nonStreamTimeout = override
+	}
 	parentCtx := req.Context()
 	var attemptCtx context.Context
 	var attemptCancel context.CancelFunc
 	var headerTimer *time.Timer
 	if info.IsStream {
-		if timeout := common2.RelayStreamHeaderTimeout; timeout > 0 {
+		if timeout := streamHeaderTimeout; timeout > 0 {
 			attemptCtx, attemptCancel = context.WithCancel(parentCtx)
 			headerTimer = time.AfterFunc(time.Duration(timeout)*time.Second, attemptCancel)
 		}
-	} else if timeout := common2.RelayNonStreamTimeout; timeout > 0 {
+	} else if timeout := nonStreamTimeout; timeout > 0 {
 		attemptCtx, attemptCancel = context.WithTimeout(parentCtx, time.Duration(timeout)*time.Second)
 	}
 	if attemptCtx != nil {
@@ -568,9 +575,9 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	}
 	if err != nil {
 		if attemptCtx != nil && attemptCtx.Err() != nil && parentCtx.Err() == nil {
-			reason, timeout := "upstream response header timeout", common2.RelayStreamHeaderTimeout
+			reason, timeout := "upstream response header timeout", streamHeaderTimeout
 			if !info.IsStream {
-				reason, timeout = "upstream response timeout", common2.RelayNonStreamTimeout
+				reason, timeout = "upstream response timeout", nonStreamTimeout
 			}
 			err = fmt.Errorf("%s after %ds: %w", reason, timeout, err)
 		}

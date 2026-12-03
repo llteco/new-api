@@ -10,6 +10,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -137,4 +138,32 @@ func TestDoRequestAttemptTimeoutDisabled(t *testing.T) {
 	body, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	assert.Equal(t, "ok", string(body))
+}
+
+// TestDoRequestChannelTimeoutOverride protects per-channel tuning: a channel
+// override applies even when the global bounds are disabled, for both
+// streaming (header wait) and non-streaming (whole response) requests.
+func TestDoRequestChannelTimeoutOverride(t *testing.T) {
+	for _, isStream := range []bool{true, false} {
+		name := "NonStream"
+		if isStream {
+			name = "Stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			setupAttemptTimeoutTest(t, 0, 0)
+			server := blockingServer(t)
+			ctx, req := newTimeoutTestContext(t, server.URL)
+			info := newTimeoutTestRelayInfo(isStream)
+			info.ChannelSetting = dto.ChannelSettings{TimeoutSeconds: 1}
+
+			start := time.Now()
+			resp, err := doRequest(ctx, req, info)
+			elapsed := time.Since(start)
+
+			require.Nil(t, resp)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "do request failed")
+			assert.Less(t, elapsed, 5*time.Second, "channel override must bound the attempt")
+		})
+	}
 }
