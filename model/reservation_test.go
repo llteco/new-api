@@ -298,3 +298,37 @@ func TestReservationInvalidEventRejectedWithoutStoppingBatch(t *testing.T) {
 	assert.Contains(t, results[0].Error, "apiKey")
 	assert.Equal(t, ReservationResultApplied, results[1].Status)
 }
+
+// 新 revision 把授权缩短为已过期时，必须清除旧的更长授权并推进 revision。
+func TestReservationNewerExpiredGrantRevokesOlderGrant(t *testing.T) {
+	setupReservationTestDB(t)
+	now := common.GetTimestamp()
+
+	_, err := ApplyReservationEvents([]ReservationEvent{
+		reservationInstanceOnlineEvent("inst-shorten", "reservation-shorten", 1, now+3600),
+		reservationGrantEvent(501, "alice@example.com", "reservation-shorten", "inst-shorten", 1, now+3600),
+	})
+	require.NoError(t, err)
+	hasGrant, _ := ReservationAccess("alice@example.com", "reservation-shorten", now)
+	require.True(t, hasGrant)
+
+	// revision 2 把预约缩短为已过期：旧授权必须被删除。
+	results, err := ApplyReservationEvents([]ReservationEvent{
+		reservationGrantEvent(501, "alice@example.com", "reservation-shorten", "inst-shorten", 2, now-1),
+	})
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	assert.Equal(t, ReservationResultApplied, results[0].Status)
+	hasGrant, _ = ReservationAccess("alice@example.com", "reservation-shorten", now)
+	assert.False(t, hasGrant)
+
+	// 延迟到达的旧 revision 不能复活授权。
+	delayed := reservationGrantEvent(501, "alice@example.com", "reservation-shorten", "inst-shorten", 1, now+3600)
+	delayed.EventId = "grant-shorten-delayed-rev1"
+	results, err = ApplyReservationEvents([]ReservationEvent{delayed})
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	assert.Equal(t, ReservationResultIgnored, results[0].Status)
+	hasGrant, _ = ReservationAccess("alice@example.com", "reservation-shorten", now)
+	assert.False(t, hasGrant)
+}

@@ -103,7 +103,11 @@ func main() {
 
 	// 模型预约授权快照；表由 migrateDB 创建，内存缓存只读。
 	// 多节点部署下事件只会触达一个节点，其他节点靠 SyncReservationCache 周期性收敛。
+	// enforce 模式下快照不可用等于门控失效，宁可启动失败也不能放行未授权请求。
 	if err := model.InitReservationCache(); err != nil {
+		if model.ReservationGateMode() == "enforce" {
+			common.FatalLog("failed to load reservation cache in enforce mode: " + err.Error())
+		}
 		common.SysError("failed to load reservation cache: " + err.Error())
 	}
 	go model.SyncReservationCache(common.SyncFrequency)

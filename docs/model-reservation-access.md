@@ -88,7 +88,7 @@ new-api 不轮询调度器，也不修改用户 token 的 `ModelLimits`；授权
 
 - `eventId` 必须全局唯一（建议 UUID），重放安全。
 - `revision` 按 `reservationId` / `instanceId` 单调递增；旧 revision 直接 `ignored`，防止乱序把过期授权复活。
-- `grant.expiresAt <= now` 直接 `ignored`；即使 `revoke` 丢失，到期后也会 403。
+- `grant.expiresAt <= now` 视为已失效：不创建授权，并清除同一 `reservationId` 的旧授权，`revision` 仍会推进；即使 `revoke` 丢失，到期后也会 403。
 - HTTP 5xx / 网络错误应重试整批；`rejected` 表示事件本身非法，记录日志后不要无限重试。
 - 单批最多 1000 条。
 

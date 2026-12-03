@@ -585,9 +585,6 @@ func applyReservationGrant(tx *gorm.DB, event *ReservationEvent, now int64) (boo
 	if email == "" || modelName == "" || instanceId == "" || event.ReservationId <= 0 || event.ExpiresAt <= 0 {
 		return false, false, invalidReservationEvent("grant requires email, model, instanceId, reservationId and expiresAt")
 	}
-	if event.ExpiresAt <= now {
-		return false, true, nil
-	}
 
 	stale, revisionExists, err := reservationRevisionStale(tx, event.ReservationId, event.Revision)
 	if err != nil {
@@ -595,6 +592,18 @@ func applyReservationGrant(tx *gorm.DB, event *ReservationEvent, now int64) (boo
 	}
 	if stale {
 		return false, true, nil
+	}
+	// 新 revision 把授权缩短为"已过期"时，必须同时清除旧的更长授权并推进 revision，
+	// 否则旧 expiresAt 会继续生效，延迟到达的旧 revision 也不会被判为过期。
+	if event.ExpiresAt <= now {
+		deleted := tx.Where("reservation_id = ?", event.ReservationId).Delete(&ReservationGrant{})
+		if deleted.Error != nil {
+			return false, false, deleted.Error
+		}
+		if err := writeReservationRevision(tx, event.ReservationId, event.Revision, revisionExists); err != nil {
+			return false, false, err
+		}
+		return deleted.RowsAffected > 0, deleted.RowsAffected == 0, nil
 	}
 
 	grant := ReservationGrant{
