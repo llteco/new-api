@@ -25,6 +25,8 @@ type RetryParam struct {
 	// initial selection in the distributor). Only failover honors the token's
 	// cross-group retry switch when a group's channels are exhausted.
 	Failover bool
+	// AllowedChannelIds 非 nil 时只在该集合内选渠道（预约实例绑定）。
+	AllowedChannelIds map[int]bool
 }
 
 func (p *RetryParam) GetRetry() int {
@@ -54,6 +56,17 @@ func (p *RetryParam) triedChannelIds() []int {
 		ids = append(ids, channelId)
 	}
 	return ids
+}
+
+// ReservationAllowedChannels 返回网关中间件写入的预约授权渠道集合。
+// nil 表示该请求不受预约限制。
+func ReservationAllowedChannels(c *gin.Context) map[int]bool {
+	value, ok := common.GetContextKey(c, constant.ContextKeyReservationAllowedChannels)
+	if !ok || value == nil {
+		return nil
+	}
+	allowed, _ := value.(map[int]bool)
+	return allowed
 }
 
 // CacheGetRandomSatisfiedChannel tries to get a random channel that satisfies
@@ -98,7 +111,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			autoGroup := autoGroups[i]
 			logger.LogDebug(param.Ctx, "Auto selecting group: %s, tried channels: %d", autoGroup, len(excludeChannelIds))
 
-			channel, _ := model.GetRandomSatisfiedChannel(autoGroup, param.ModelName, excludeChannelIds, param.RequestPath)
+			channel, _ := model.GetRandomSatisfiedChannelWithAllowed(autoGroup, param.ModelName, excludeChannelIds, param.RequestPath, param.AllowedChannelIds)
 			if channel == nil {
 				// Current group has no untried channel for this model.
 				// 当前分组没有该模型的未尝试渠道。
@@ -117,7 +130,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 		return nil, selectGroup, nil
 	}
 
-	channel, err := model.GetRandomSatisfiedChannel(param.TokenGroup, param.ModelName, excludeChannelIds, param.RequestPath)
+	channel, err := model.GetRandomSatisfiedChannelWithAllowed(param.TokenGroup, param.ModelName, excludeChannelIds, param.RequestPath, param.AllowedChannelIds)
 	if err != nil {
 		return nil, param.TokenGroup, err
 	}

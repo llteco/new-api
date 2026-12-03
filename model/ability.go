@@ -66,6 +66,12 @@ func GetAllEnableAbilities() []Ability {
 // channels already attempted in this request, then pick weighted-random among
 // the highest priority tier left. Returns nil when no candidate remains.
 func GetChannel(group string, model string, excludeChannelIds []int, requestPath string) (*Channel, error) {
+	return GetChannelWithAllowed(group, model, excludeChannelIds, requestPath, nil)
+}
+
+// GetChannelWithAllowed 是 GetChannel 的带白名单版本，用于预约实例绑定。
+// allowedChannelIds 为 nil 表示不限制，非 nil 空集合表示没有候选渠道。
+func GetChannelWithAllowed(group string, model string, excludeChannelIds []int, requestPath string, allowedChannelIds map[int]bool) (*Channel, error) {
 	queryAbilities := func(modelName string) ([]Ability, error) {
 		channelQuery := DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, modelName, true)
 		if len(excludeChannelIds) > 0 {
@@ -75,7 +81,17 @@ func GetChannel(group string, model string, excludeChannelIds []int, requestPath
 		if err := channelQuery.Order("weight DESC").Find(&abilities).Error; err != nil {
 			return nil, err
 		}
-		return filterAbilitiesByRequestPathAndModel(abilities, requestPath, model), nil
+		abilities = filterAbilitiesByRequestPathAndModel(abilities, requestPath, model)
+		if allowedChannelIds != nil {
+			kept := make([]Ability, 0, len(abilities))
+			for _, ability := range abilities {
+				if allowedChannelIds[ability.ChannelId] {
+					kept = append(kept, ability)
+				}
+			}
+			abilities = kept
+		}
+		return abilities, nil
 	}
 
 	abilities, err := queryAbilities(model)
