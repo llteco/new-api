@@ -188,12 +188,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}()
 
 	retryParam := &service.RetryParam{
-		Ctx:         c,
-		TokenGroup:  common.GetContextKeyString(c, constant.ContextKeyUsingGroup),
-		ModelName:   relayInfo.OriginModelName,
-		RequestPath: c.Request.URL.Path,
-		Retry:       common.GetPointer(0),
-		Failover:    true,
+		Ctx:               c,
+		TokenGroup:        common.GetContextKeyString(c, constant.ContextKeyUsingGroup),
+		ModelName:         relayInfo.OriginModelName,
+		RequestPath:       c.Request.URL.Path,
+		Retry:             common.GetPointer(0),
+		Failover:          true,
+		AllowedChannelIds: service.ReservationAllowedChannels(c),
 	}
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
@@ -601,12 +602,13 @@ func RelayTask(c *gin.Context) {
 	}()
 
 	retryParam := &service.RetryParam{
-		Ctx:         c,
-		TokenGroup:  common.GetContextKeyString(c, constant.ContextKeyUsingGroup),
-		ModelName:   relayInfo.OriginModelName,
-		RequestPath: c.Request.URL.Path,
-		Retry:       common.GetPointer(0),
-		Failover:    true,
+		Ctx:               c,
+		TokenGroup:        common.GetContextKeyString(c, constant.ContextKeyUsingGroup),
+		ModelName:         relayInfo.OriginModelName,
+		RequestPath:       c.Request.URL.Path,
+		Retry:             common.GetPointer(0),
+		Failover:          true,
+		AllowedChannelIds: service.ReservationAllowedChannels(c),
 	}
 
 	var lastTaskErr *taskdto.TaskError
