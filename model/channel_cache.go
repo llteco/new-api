@@ -117,9 +117,16 @@ func SyncChannelCache(frequency int) {
 // one tier before falling back to the next; selection within a tier is
 // weighted random. Returns nil when no candidate is left.
 func GetRandomSatisfiedChannel(group string, model string, excludeChannelIds []int, requestPath string) (*Channel, error) {
+	return GetRandomSatisfiedChannelWithAllowed(group, model, excludeChannelIds, requestPath, nil)
+}
+
+// GetRandomSatisfiedChannelWithAllowed 在 GetRandomSatisfiedChannel 基础上
+// 再用 allowedChannelIds 收窄候选集。allowed 为 nil 表示不限制；非 nil 空集合
+// 表示没有可用渠道（dstack 预约有效但 run 尚未上线）。
+func GetRandomSatisfiedChannelWithAllowed(group string, model string, excludeChannelIds []int, requestPath string, allowedChannelIds map[int]bool) (*Channel, error) {
 	// if memory cache is disabled, get channel directly from database
 	if !common.MemoryCacheEnabled {
-		return GetChannel(group, model, excludeChannelIds, requestPath)
+		return GetChannelWithAllowed(group, model, excludeChannelIds, requestPath, allowedChannelIds)
 	}
 
 	channelSyncLock.RLock()
@@ -131,14 +138,18 @@ func GetRandomSatisfiedChannel(group string, model string, excludeChannelIds []i
 		excluded[channelId] = true
 	}
 	remaining := func(candidates []int) []int {
-		if len(excluded) == 0 {
+		if len(excluded) == 0 && allowedChannelIds == nil {
 			return candidates
 		}
 		kept := make([]int, 0, len(candidates))
 		for _, channelId := range candidates {
-			if !excluded[channelId] {
-				kept = append(kept, channelId)
+			if excluded[channelId] {
+				continue
 			}
+			if allowedChannelIds != nil && !allowedChannelIds[channelId] {
+				continue
+			}
+			kept = append(kept, channelId)
 		}
 		return kept
 	}

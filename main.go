@@ -101,6 +101,9 @@ func main() {
 		go model.SyncChannelCache(common.SyncFrequency)
 	}
 
+	// dstack 预约授权快照；表由 migrateDB 创建，内存缓存只读。
+	model.InitDstackCache()
+
 	// Warm pricing after channel cache initialization so Advanced Custom
 	// endpoint inference can read cached route settings on first request.
 	model.GetPricing()

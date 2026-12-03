@@ -299,6 +299,11 @@ func migrateDB() error {
 		&CasbinRule{},
 		&AuthzRole{},
 		&TokenChannelQuota{},
+		&DstackModel{},
+		&DstackRun{},
+		&DstackGrant{},
+		&DstackEventLog{},
+		&DstackSlotRevision{},
 	)
 	if err != nil {
 		return err
@@ -361,6 +366,11 @@ func migrateDBFast() error {
 		{&SystemTask{}, "SystemTask"},
 		{&SystemTaskLock{}, "SystemTaskLock"},
 		{&TokenChannelQuota{}, "TokenChannelQuota"},
+		{&DstackModel{}, "DstackModel"},
+		{&DstackRun{}, "DstackRun"},
+		{&DstackGrant{}, "DstackGrant"},
+		{&DstackEventLog{}, "DstackEventLog"},
+		{&DstackSlotRevision{}, "DstackSlotRevision"},
 	}
 	// 动态计算migration数量，确保errChan缓冲区足够大
 	errChan := make(chan error, len(migrations))

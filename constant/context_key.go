@@ -49,8 +49,12 @@ const (
 	ContextKeyUserStatus  ContextKey = "user_status"
 	ContextKeyUserEmail   ContextKey = "user_email"
 	ContextKeyUserGroup   ContextKey = "user_group"
+	ContextKeyUserRole    ContextKey = "user_role"
 	ContextKeyUsingGroup  ContextKey = "group"
 	ContextKeyUserName    ContextKey = "username"
+
+	// ContextKeyDstackAllowedChannels 只允许请求路由到这些渠道；nil 表示不限制。
+	ContextKeyDstackAllowedChannels ContextKey = "dstack_allowed_channels"
 
 	ContextKeyLocalCountTokens ContextKey = "local_count_tokens"
 

@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -63,6 +64,35 @@ func abortDistributeWithErrorLog(c *gin.Context, statusCode int, message string,
 	model.RecordErrorLog(c, userId, channelId, modelName, c.GetString("token_name"), content, c.GetInt("token_id"), 0, false, group, other)
 }
 
+// enforceDstackAccess 对 dstack 纳管模型做预约门控。返回 true 表示拒绝请求。
+// 通过时把可路由的 channel 集合写入 context，后续初次选择与 failover 都只在该集合内选。
+func enforceDstackAccess(c *gin.Context, modelName string) bool {
+	if modelName == "" || !model.IsDstackModel(modelName) {
+		return false
+	}
+	mode := model.DstackGateMode()
+	if mode == "off" {
+		return false
+	}
+	role := common.GetContextKeyInt(c, constant.ContextKeyUserRole)
+	if model.DstackBypassAdmin() && role >= common.RoleAdminUser {
+		return false
+	}
+	email := common.GetContextKeyString(c, constant.ContextKeyUserEmail)
+	hasGrant, allowed := model.DstackAccess(email, modelName, common.GetTimestamp())
+	if !hasGrant {
+		if mode == "shadow" {
+			logger.LogInfo(c, fmt.Sprintf("dstack gate shadow: user %s has no active reservation for model %s", email, modelName))
+			return false
+		}
+		return true
+	}
+	if mode == "enforce" {
+		common.SetContextKey(c, constant.ContextKeyDstackAllowedChannels, allowed)
+	}
+	return false
+}
+
 func Distribute() func(c *gin.Context) {
 	return func(c *gin.Context) {
 		var channel *model.Channel
@@ -70,6 +100,10 @@ func Distribute() func(c *gin.Context) {
 		modelRequest, shouldSelectChannel, err := getModelRequest(c)
 		if err != nil {
 			abortDistributeWithErrorLog(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": err.Error()}), "", 0, types.ErrorCodeInvalidRequest)
+			return
+		}
+		if shouldSelectChannel && enforceDstackAccess(c, modelRequest.Model) {
+			abortDistributeWithErrorLog(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorDstackReservationRequired, map[string]any{"Model": modelRequest.Model}), modelRequest.Model, 0, types.ErrorCodeAccessDenied)
 			return
 		}
 		if ok {
@@ -139,8 +173,10 @@ func Distribute() func(c *gin.Context) {
 
 				if preferredChannelID, found := service.GetPreferredChannelByAffinity(c, modelRequest.Model, usingGroup); found {
 					affinityUsable := false
+					allowedChannelIds := service.DstackAllowedChannels(c)
 					preferred, err := model.CacheGetChannel(preferredChannelID)
 					if err == nil && preferred != nil && preferred.Status == common.ChannelStatusEnabled &&
+						(allowedChannelIds == nil || allowedChannelIds[preferred.Id]) &&
 						channelSupportsRequestPath(preferred, c.Request.URL.Path, modelRequest.Model) {
 						if usingGroup == "auto" {
 							userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
@@ -169,11 +205,12 @@ func Distribute() func(c *gin.Context) {
 
 				if channel == nil {
 					channel, selectGroup, err = service.CacheGetRandomSatisfiedChannel(&service.RetryParam{
-						Ctx:         c,
-						ModelName:   modelRequest.Model,
-						TokenGroup:  usingGroup,
-						RequestPath: c.Request.URL.Path,
-						Retry:       common.GetPointer(0),
+						Ctx:               c,
+						ModelName:         modelRequest.Model,
+						TokenGroup:        usingGroup,
+						RequestPath:       c.Request.URL.Path,
+						Retry:             common.GetPointer(0),
+						AllowedChannelIds: service.DstackAllowedChannels(c),
 					})
 					if err != nil {
 						showGroup := usingGroup
@@ -234,10 +271,11 @@ func Distribute() func(c *gin.Context) {
 func selectChannelWithAvailableKey(c *gin.Context, failedChannelId int, modelName string) *model.Channel {
 	usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 	param := &service.RetryParam{
-		Ctx:         c,
-		ModelName:   modelName,
-		TokenGroup:  usingGroup,
-		RequestPath: c.Request.URL.Path,
+		Ctx:               c,
+		ModelName:         modelName,
+		TokenGroup:        usingGroup,
+		RequestPath:       c.Request.URL.Path,
+		AllowedChannelIds: service.DstackAllowedChannels(c),
 	}
 	param.MarkTried(failedChannelId)
 	for {

@@ -244,6 +244,12 @@ func ListModels(c *gin.Context, modelType int) {
 		}
 	}
 	models := service.GetGroupsEnabledModels(ownerGroups)
+	models = model.FilterDstackModelsForUser(
+		common.GetContextKeyString(c, constant.ContextKeyUserEmail),
+		common.GetContextKeyInt(c, constant.ContextKeyUserRole),
+		models,
+		common.GetTimestamp(),
+	)
 	for _, modelName := range models {
 		if modelLimitEnable {
 			matchingName := ratio_setting.FormatMatchingModelName(modelName)
